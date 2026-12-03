@@ -1,0 +1,2038 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local Environment = getgenv and getgenv() or shared
+
+if Environment.LostFrontDrawingESP and type(Environment.LostFrontDrawingESP.Unload) == "function" then
+	pcall(Environment.LostFrontDrawingESP.Unload)
+end
+
+if not Drawing or type(Drawing.new) ~= "function" then
+	error("Drawing library is not supported by this executor")
+end
+
+local Controller = {
+	Unloaded = false,
+	TeamRegistryFound = false,
+	LocalTeam = "unknown",
+	SilentTarget = nil,
+	SilentTargetKind = nil,
+	FastCastHookInstalled = false,
+	FastCastCalls = 0,
+	SilentRedirects = 0,
+	LastSilentTarget = "",
+	Connections = {},
+	PlayerEntries = {},
+	DroneEntries = {},
+	HighlightEntries = {},
+	Settings = {
+		SilentAimEnabled = false,
+		SilentAimTeamCheck = true,
+		SilentAimVisibilityCheck = true,
+		SilentAimPrediction = true,
+		SilentAimHitChance = 100,
+		SilentAimTargetType = "Players and Drones",
+		SilentAimTargetPart = "Head",
+		SilentAimMaxDistance = 2500,
+		SilentAimFOV = 150,
+		SilentAimShowFOV = true,
+		SilentAimFOVColor = Color3.fromRGB(255, 255, 255),
+		SilentAimLockedFOVColor = Color3.fromRGB(80, 255, 140),
+		SilentAimFOVThickness = 1,
+		SilentAimFOVOpacity = 0.8,
+		PlayerEnabled = false,
+		PlayerBoxes = true,
+		PlayerNames = true,
+		PlayerDistance = true,
+		PlayerTracers = false,
+		ShowTeammates = false,
+		PlayerMaxDistance = 2500,
+		EnemyColor = Color3.fromRGB(255, 80, 80),
+		TeammateColor = Color3.fromRGB(80, 180, 255),
+		DroneEnabled = false,
+		DroneBoxes = true,
+		DroneNames = true,
+		DroneTeams = true,
+		DroneDistance = true,
+		DroneTracers = false,
+		DroneRearArrows = true,
+		DroneTeamCheck = true,
+		ShowOwnDrone = false,
+		DroneMaxDistance = 2500,
+		FriendlyDroneColor = Color3.fromRGB(80, 180, 255),
+		EnemyDroneColor = Color3.fromRGB(255, 90, 70),
+		UnknownDroneColor = Color3.fromRGB(255, 210, 70),
+		HighlightEnabled = false,
+		HighlightRainbow = false,
+		HighlightColor = Color3.fromRGB(0, 170, 255),
+		HighlightFillTransparency = 0.45,
+		HighlightOutlineTransparency = 0,
+		HighlightTeamCheck = true,
+		HighlightShowTeammates = false,
+		HighlightMaxDistance = 2500,
+		RearArrowRadius = 70,
+		RearArrowSize = 11,
+		BoxThickness = 1,
+		TextSize = 13,
+		Opacity = 1
+	}
+}
+
+Environment.LostFrontDrawingESP = Controller
+
+local function addConnection(connection)
+	table.insert(Controller.Connections, connection)
+	return connection
+end
+
+local function createDrawing(kind, properties)
+	local object = Drawing.new(kind)
+	for property, value in pairs(properties) do
+		object[property] = value
+	end
+	return object
+end
+
+local function removeDrawing(object)
+	if not object then
+		return
+	end
+	pcall(function()
+		object.Visible = false
+	end)
+	pcall(function()
+		if object.Remove then
+			object:Remove()
+		else
+			object:Destroy()
+		end
+	end)
+end
+
+local SilentFOVCircle = createDrawing("Circle", {
+	Visible = false,
+	Filled = false,
+	Color = Controller.Settings.SilentAimFOVColor,
+	NumSides = 72,
+	Radius = Controller.Settings.SilentAimFOV,
+	Thickness = Controller.Settings.SilentAimFOVThickness,
+	Transparency = Controller.Settings.SilentAimFOVOpacity,
+	ZIndex = 5
+})
+
+Controller.SilentFOVCircle = SilentFOVCircle
+
+local function createVisual(includeRearArrow)
+	local font = Drawing.Fonts and (Drawing.Fonts.Plex or Drawing.Fonts.UI) or 2
+	local visual = {
+		Outline = createDrawing("Square", {
+			Visible = false,
+			Filled = false,
+			Color = Color3.new(0, 0, 0),
+			Thickness = 3,
+			Transparency = 1,
+			ZIndex = 1
+		}),
+		Box = createDrawing("Square", {
+			Visible = false,
+			Filled = false,
+			Color = Color3.new(1, 1, 1),
+			Thickness = 1,
+			Transparency = 1,
+			ZIndex = 2
+		}),
+		Text = createDrawing("Text", {
+			Visible = false,
+			Center = true,
+			Outline = true,
+			OutlineColor = Color3.new(0, 0, 0),
+			Color = Color3.new(1, 1, 1),
+			Size = 13,
+			Font = font,
+			Transparency = 1,
+			ZIndex = 3
+		}),
+		Tracer = createDrawing("Line", {
+			Visible = false,
+			Color = Color3.new(1, 1, 1),
+			Thickness = 1,
+			Transparency = 1,
+			ZIndex = 2
+		})
+	}
+	if includeRearArrow then
+		visual.ArrowTop = createDrawing("Line", {
+			Visible = false,
+			Color = Color3.new(1, 1, 1),
+			Thickness = 2,
+			Transparency = 1,
+			ZIndex = 4
+		})
+		visual.ArrowBottom = createDrawing("Line", {
+			Visible = false,
+			Color = Color3.new(1, 1, 1),
+			Thickness = 2,
+			Transparency = 1,
+			ZIndex = 4
+		})
+	end
+	return visual
+end
+
+local function hideVisual(visual)
+	visual.Outline.Visible = false
+	visual.Box.Visible = false
+	visual.Text.Visible = false
+	visual.Tracer.Visible = false
+	if visual.ArrowTop then
+		visual.ArrowTop.Visible = false
+		visual.ArrowBottom.Visible = false
+	end
+end
+
+local function removeVisual(visual)
+	removeDrawing(visual.Outline)
+	removeDrawing(visual.Box)
+	removeDrawing(visual.Text)
+	removeDrawing(visual.Tracer)
+	removeDrawing(visual.ArrowTop)
+	removeDrawing(visual.ArrowBottom)
+end
+
+local function getAnchor(model)
+	if not model or not model:IsA("Model") then
+		return nil
+	end
+	return model.PrimaryPart
+		or model:FindFirstChild("HumanoidRootPart")
+		or model:FindFirstChild("Head")
+		or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function getBounds(model, camera)
+	local success, boxCFrame, boxSize = pcall(model.GetBoundingBox, model)
+	if not success or boxSize.Magnitude <= 0 then
+		return nil
+	end
+
+	local minX = math.huge
+	local minY = math.huge
+	local maxX = -math.huge
+	local maxY = -math.huge
+
+	for x = -1, 1, 2 do
+		for y = -1, 1, 2 do
+			for z = -1, 1, 2 do
+				local worldPoint = boxCFrame:PointToWorldSpace(Vector3.new(
+					boxSize.X * x * 0.5,
+					boxSize.Y * y * 0.5,
+					boxSize.Z * z * 0.5
+				))
+				local screenPoint = camera:WorldToViewportPoint(worldPoint)
+				if screenPoint.Z <= 0 then
+					return nil
+				end
+				minX = math.min(minX, screenPoint.X)
+				minY = math.min(minY, screenPoint.Y)
+				maxX = math.max(maxX, screenPoint.X)
+				maxY = math.max(maxY, screenPoint.Y)
+			end
+		end
+	end
+
+	local viewport = camera.ViewportSize
+	if maxX < 0 or maxY < 0 or minX > viewport.X or minY > viewport.Y then
+		return nil
+	end
+
+	minX = math.clamp(minX, 0, viewport.X)
+	minY = math.clamp(minY, 0, viewport.Y)
+	maxX = math.clamp(maxX, 0, viewport.X)
+	maxY = math.clamp(maxY, 0, viewport.Y)
+
+	local width = maxX - minX
+	local height = maxY - minY
+	if width < 2 or height < 2 then
+		return nil
+	end
+
+	return Vector2.new(minX, minY), Vector2.new(width, height)
+end
+
+local function getDistanceOrigin(camera)
+	local character = LocalPlayer.Character
+	local anchor = getAnchor(character)
+	return anchor and anchor.Position or camera.CFrame.Position
+end
+
+local TeamRegistry
+local LastTeamRegistrySearch = 0
+
+local function getTeamRegistry()
+	if TeamRegistry and type(TeamRegistry.players) == "table" then
+		return TeamRegistry
+	end
+
+	if os.clock() - LastTeamRegistrySearch < 2 then
+		return nil
+	end
+
+	LastTeamRegistrySearch = os.clock()
+	if type(filtergc) ~= "function" then
+		return nil
+	end
+
+	local success, registry = pcall(filtergc, "table", {
+		Keys = { "isFriendly", "getclient", "getEnemyTeam", "getPlayer", "players" }
+	}, true)
+
+	if not success or type(registry) ~= "table" or type(registry.players) ~= "table" then
+		return nil
+	end
+
+	TeamRegistry = registry
+	Controller.TeamRegistryFound = true
+	local clientData = registry.players[LocalPlayer]
+	Controller.LocalTeam = clientData and clientData.team or "unknown"
+	return registry
+end
+
+local function getPlayerTeamState(player)
+	if not player then
+		return nil, "unknown"
+	end
+
+	local registry = getTeamRegistry()
+	if registry then
+		local clientData = registry.players[LocalPlayer]
+		local playerData = registry.players[player]
+		if clientData and playerData and clientData.team and playerData.team then
+			return clientData.team == playerData.team, tostring(playerData.team)
+		end
+	end
+
+	if player == LocalPlayer then
+		return true, "ally"
+	end
+
+	if LocalPlayer.Team and player.Team then
+		return LocalPlayer.Team == player.Team, player.Team.Name
+	end
+
+	local localCharacter = LocalPlayer.Character
+	local character = player.Character
+	if not localCharacter or not character then
+		return nil, "unknown"
+	end
+
+	local localContainer = localCharacter.Parent
+	local targetContainer = character.Parent
+	if not localContainer or not targetContainer or localContainer == Workspace or targetContainer == Workspace then
+		return nil, "unknown"
+	end
+
+	local friendly = localContainer == targetContainer
+	return friendly, friendly and "ally" or "enemy"
+end
+
+local function isTeammate(player)
+	local friendly = getPlayerTeamState(player)
+	return friendly == true
+end
+
+local SilentAimRandom = Random.new()
+local LastSilentTargetUpdate = 0
+local ProjectileModule
+local CalculateDirectionTarget
+local OriginalCalculateDirection
+local HookedCalculateDirection
+
+local function getSilentTargetPart(player, randomize)
+	local character = player and player.Character
+	if not character then
+		return nil
+	end
+
+	local selected = Controller.Settings.SilentAimTargetPart
+	local names
+	if selected == "Random" then
+		if randomize then
+			names = { "Head", "UpperTorso", "Torso", "HumanoidRootPart", "LowerTorso" }
+			for index = #names, 2, -1 do
+				local other = SilentAimRandom:NextInteger(1, index)
+				names[index], names[other] = names[other], names[index]
+			end
+		else
+			names = { "Head", "UpperTorso", "Torso", "HumanoidRootPart", "LowerTorso" }
+		end
+	else
+		names = { selected, "Head", "UpperTorso", "Torso", "HumanoidRootPart" }
+	end
+
+	for _, name in ipairs(names) do
+		local part = character:FindFirstChild(name)
+		if part and part:IsA("BasePart") then
+			return part
+		end
+	end
+
+	return getAnchor(character)
+end
+
+local function getSilentDronePart(model)
+	if not model or not model:IsA("Model") then
+		return nil
+	end
+
+	local hitbox = model:FindFirstChild("hitbox")
+	if hitbox and hitbox:IsA("BasePart") then
+		return hitbox
+	end
+
+	local aimPoint = model:FindFirstChild("AimPoint")
+	if aimPoint and aimPoint:IsA("BasePart") then
+		return aimPoint
+	end
+
+	return getAnchor(model)
+end
+
+local function isSilentTargetVisible(container, part, camera)
+	if not Controller.Settings.SilentAimVisibilityCheck then
+		return true
+	end
+
+	if not container or not part or not camera then
+		return false
+	end
+
+	local exclusions = { camera }
+	if LocalPlayer.Character then
+		table.insert(exclusions, LocalPlayer.Character)
+	end
+	local ignore = Workspace:FindFirstChild("ignore")
+	if ignore then
+		table.insert(exclusions, ignore)
+	end
+
+	local parameters = RaycastParams.new()
+	parameters.FilterType = Enum.RaycastFilterType.Exclude
+	parameters.FilterDescendantsInstances = exclusions
+	parameters.IgnoreWater = true
+
+	local origin = camera.CFrame.Position
+	local result = Workspace:Raycast(origin, part.Position - origin, parameters)
+	return result == nil or result.Instance:IsDescendantOf(container)
+end
+
+local function isSilentPlayerEligible(player, part, camera)
+	if not player or player == LocalPlayer or not part then
+		return false
+	end
+
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not character
+		or not character:IsDescendantOf(Workspace)
+		or humanoid and humanoid.Health <= 0
+		or Controller.Settings.SilentAimTeamCheck and isTeammate(player) then
+		return false
+	end
+
+	local distance = (part.Position - camera.CFrame.Position).Magnitude
+	return distance <= Controller.Settings.SilentAimMaxDistance
+		and isSilentTargetVisible(character, part, camera)
+end
+
+local function isSilentDroneEligible(model, part, camera)
+	if not model or not model:IsA("Model") or not part or not model:IsDescendantOf(Workspace) then
+		return false
+	end
+
+	local ownerName = model:GetAttribute("player")
+	local throttle = model:GetAttribute("throttle")
+	if type(ownerName) ~= "string" or ownerName == "" or throttle == nil then
+		return false
+	end
+
+	local ownerPlayer = Players:FindFirstChild(ownerName)
+	if ownerPlayer == LocalPlayer then
+		return false
+	end
+	if Controller.Settings.SilentAimTeamCheck and ownerPlayer and isTeammate(ownerPlayer) then
+		return false
+	end
+
+	local distance = (part.Position - camera.CFrame.Position).Magnitude
+	return distance <= Controller.Settings.SilentAimMaxDistance
+		and isSilentTargetVisible(model, part, camera)
+end
+
+local function updateSilentAimTarget(camera)
+	local settings = Controller.Settings
+	local center = camera.ViewportSize * 0.5
+
+	SilentFOVCircle.Position = center
+	SilentFOVCircle.Radius = settings.SilentAimFOV
+	SilentFOVCircle.Thickness = settings.SilentAimFOVThickness
+	SilentFOVCircle.Transparency = settings.SilentAimFOVOpacity
+	SilentFOVCircle.Visible = settings.SilentAimEnabled and settings.SilentAimShowFOV
+
+	if not settings.SilentAimEnabled then
+		Controller.SilentTarget = nil
+		Controller.SilentTargetKind = nil
+		SilentFOVCircle.Color = settings.SilentAimFOVColor
+		return
+	end
+
+	local now = os.clock()
+	if now - LastSilentTargetUpdate < 0.05 then
+		SilentFOVCircle.Color = Controller.SilentTarget and settings.SilentAimLockedFOVColor or settings.SilentAimFOVColor
+		return
+	end
+
+	LastSilentTargetUpdate = now
+	local bestTarget
+	local bestKind
+	local bestScreenDistance = settings.SilentAimFOV
+	local targetType = settings.SilentAimTargetType
+
+	if targetType ~= "Drones" then
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player ~= LocalPlayer then
+				local part = getSilentTargetPart(player, false)
+				if part then
+					local screenPoint, onScreen = camera:WorldToViewportPoint(part.Position)
+					if onScreen and screenPoint.Z > 0 then
+						local screenDistance = (Vector2.new(screenPoint.X, screenPoint.Y) - center).Magnitude
+						if screenDistance <= bestScreenDistance and isSilentPlayerEligible(player, part, camera) then
+							bestScreenDistance = screenDistance
+							bestTarget = player
+							bestKind = "Player"
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if targetType ~= "Players" then
+		for model in pairs(Controller.DroneEntries) do
+			local part = getSilentDronePart(model)
+			if part then
+				local screenPoint, onScreen = camera:WorldToViewportPoint(part.Position)
+				if onScreen and screenPoint.Z > 0 then
+					local screenDistance = (Vector2.new(screenPoint.X, screenPoint.Y) - center).Magnitude
+					if screenDistance <= bestScreenDistance and isSilentDroneEligible(model, part, camera) then
+						bestScreenDistance = screenDistance
+						bestTarget = model
+						bestKind = "Drone"
+					end
+				end
+			end
+		end
+	end
+
+	Controller.SilentTarget = bestTarget
+	Controller.SilentTargetKind = bestKind
+	SilentFOVCircle.Color = bestTarget and settings.SilentAimLockedFOVColor or settings.SilentAimFOVColor
+end
+
+local function getSilentAimPoint(origin, speed, acceleration)
+	local settings = Controller.Settings
+	local target = Controller.SilentTarget
+	local targetKind = Controller.SilentTargetKind
+	local camera = Workspace.CurrentCamera
+	local part
+	local velocityPart
+	local eligible = false
+
+	if targetKind == "Drone" then
+		part = getSilentDronePart(target)
+		velocityPart = target and (target.PrimaryPart or part)
+		eligible = camera and isSilentDroneEligible(target, part, camera) or false
+	elseif targetKind == "Player" then
+		part = getSilentTargetPart(target, true)
+		velocityPart = part
+		eligible = camera and isSilentPlayerEligible(target, part, camera) or false
+	end
+
+	if not eligible then
+		return nil
+	end
+
+	if settings.SilentAimHitChance < 100
+		and SilentAimRandom:NextNumber(0, 100) > settings.SilentAimHitChance then
+		return nil
+	end
+
+	local aimPoint = part.Position
+	if settings.SilentAimPrediction then
+		local projectileSpeed = type(speed) == "number" and math.abs(speed) or 0
+		if projectileSpeed > 0 then
+			local travelTime = (aimPoint - origin).Magnitude / projectileSpeed
+			aimPoint = aimPoint + velocityPart.AssemblyLinearVelocity * travelTime
+			if typeof(acceleration) == "Vector3" then
+				aimPoint = aimPoint - acceleration * travelTime * travelTime * 0.5
+			end
+		end
+	end
+
+	return aimPoint
+end
+
+local function getSilentTargetLabel()
+	local target = Controller.SilentTarget
+	if Controller.SilentTargetKind == "Drone" and target then
+		return "Drone: " .. tostring(target:GetAttribute("player") or "unknown")
+	end
+	if Controller.SilentTargetKind == "Player" and target then
+		return target.Name
+	end
+	return ""
+end
+
+local function installSilentAimHook()
+	if Controller.FastCastHookInstalled then
+		return true
+	end
+	if type(filtergc) ~= "function" then
+		return false
+	end
+
+	local success, projectile = pcall(filtergc, "table", {
+		Keys = { "object", "raycast", "calculateDirection", "makeSpread", "init", "providers", "new" }
+	}, true)
+	if not success
+		or type(projectile) ~= "table"
+		or type(projectile.calculateDirection) ~= "function" then
+		return false
+	end
+
+	if type(hookfunction) ~= "function" then
+		return false
+	end
+
+	ProjectileModule = projectile
+	CalculateDirectionTarget = projectile.calculateDirection
+
+	local calculateDirectionReplacement = function(origin, cameraCFrame, ...)
+		local result = OriginalCalculateDirection(origin, cameraCFrame, ...)
+		Controller.FastCastCalls = Controller.FastCastCalls + 1
+		local settings = Controller.Settings
+		if not Controller.Unloaded
+			and settings.SilentAimEnabled
+			and typeof(origin) == "Vector3"
+			and typeof(cameraCFrame) == "CFrame"
+			and type(result) == "table" then
+			local camera = Workspace.CurrentCamera
+			local localAnchor = getAnchor(LocalPlayer.Character)
+			local nearCamera = camera and (origin - camera.CFrame.Position).Magnitude <= 25
+			local nearCharacter = localAnchor and (origin - localAnchor.Position).Magnitude <= 30
+			if nearCamera or nearCharacter then
+				local speed
+				if typeof(result.castDirection) == "Vector3" then
+					speed = result.castDirection.Magnitude
+				end
+				if type(speed) ~= "number" or speed <= 0 then
+					speed = 1000
+				end
+
+				local acceleration = Vector3.new(0, -Workspace.Gravity / 8, 0)
+
+				local aimSuccess, aimPoint = pcall(getSilentAimPoint, origin, speed, acceleration)
+				if aimSuccess and aimPoint then
+					local muzzleDifference = aimPoint - origin
+					local cameraDifference = aimPoint - cameraCFrame.Position
+					if muzzleDifference.Magnitude > 0 and cameraDifference.Magnitude > 0 then
+						local castMagnitude = typeof(result.castDirection) == "Vector3"
+							and result.castDirection.Magnitude
+							or speed
+						result.position = aimPoint
+						result.direction = muzzleDifference.Unit
+						result.rayDirection = cameraDifference.Unit
+						result.castDirection = result.rayDirection * castMagnitude
+						Controller.SilentRedirects = Controller.SilentRedirects + 1
+						Controller.LastSilentTarget = getSilentTargetLabel()
+					end
+				end
+			end
+		end
+		return result
+	end
+
+	HookedCalculateDirection = type(newcclosure) == "function"
+		and newcclosure(calculateDirectionReplacement)
+		or calculateDirectionReplacement
+
+	local directionHookSuccess, originalDirection = pcall(
+		hookfunction,
+		CalculateDirectionTarget,
+		HookedCalculateDirection
+	)
+	if not directionHookSuccess or type(originalDirection) ~= "function" then
+		ProjectileModule = nil
+		CalculateDirectionTarget = nil
+		HookedCalculateDirection = nil
+		return false
+	end
+
+	OriginalCalculateDirection = originalDirection
+	Controller.FastCastHookInstalled = true
+	return true
+end
+
+local function renderRearArrow(visual, anchor, color, camera)
+	if not visual.ArrowTop then
+		return
+	end
+
+	local settings = Controller.Settings
+	local relative = camera.CFrame:PointToObjectSpace(anchor.Position)
+	if not settings.DroneRearArrows or relative.Z <= 0 then
+		visual.ArrowTop.Visible = false
+		visual.ArrowBottom.Visible = false
+		return
+	end
+
+	local direction = Vector2.new(relative.X, -relative.Y)
+	if direction.Magnitude < 0.001 then
+		direction = Vector2.new(1, 0)
+	else
+		direction = direction.Unit
+	end
+
+	local perpendicular = Vector2.new(-direction.Y, direction.X)
+	local center = camera.ViewportSize * 0.5
+	local arrowCenter = center + direction * settings.RearArrowRadius
+	local tip = arrowCenter + direction * settings.RearArrowSize
+	local back = arrowCenter - direction * settings.RearArrowSize * 0.65
+	local wing = settings.RearArrowSize * 0.8
+	local upper = back + perpendicular * wing
+	local lower = back - perpendicular * wing
+	local thickness = math.max(2, settings.BoxThickness)
+
+	visual.ArrowTop.From = upper
+	visual.ArrowTop.To = tip
+	visual.ArrowTop.Color = color
+	visual.ArrowTop.Thickness = thickness
+	visual.ArrowTop.Transparency = settings.Opacity
+	visual.ArrowTop.Visible = true
+
+	visual.ArrowBottom.From = lower
+	visual.ArrowBottom.To = tip
+	visual.ArrowBottom.Color = color
+	visual.ArrowBottom.Thickness = thickness
+	visual.ArrowBottom.Transparency = settings.Opacity
+	visual.ArrowBottom.Visible = true
+end
+
+local function renderVisual(visual, model, label, color, showBox, showText, showTracer, camera)
+	local position, size = getBounds(model, camera)
+	if not position then
+		hideVisual(visual)
+		return
+	end
+
+	local settings = Controller.Settings
+	local transparency = settings.Opacity
+
+	visual.Outline.Position = position
+	visual.Outline.Size = size
+	visual.Outline.Thickness = settings.BoxThickness + 2
+	visual.Outline.Transparency = transparency
+	visual.Outline.Visible = showBox
+
+	visual.Box.Position = position
+	visual.Box.Size = size
+	visual.Box.Color = color
+	visual.Box.Thickness = settings.BoxThickness
+	visual.Box.Transparency = transparency
+	visual.Box.Visible = showBox
+
+	visual.Text.Text = label
+	visual.Text.Position = Vector2.new(position.X + size.X * 0.5, math.max(0, position.Y - settings.TextSize - 3))
+	visual.Text.Color = color
+	visual.Text.Size = settings.TextSize
+	visual.Text.Transparency = transparency
+	visual.Text.Visible = showText and label ~= ""
+
+	visual.Tracer.From = Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y - 2)
+	visual.Tracer.To = Vector2.new(position.X + size.X * 0.5, position.Y + size.Y)
+	visual.Tracer.Color = color
+	visual.Tracer.Thickness = settings.BoxThickness
+	visual.Tracer.Transparency = transparency
+	visual.Tracer.Visible = showTracer
+end
+
+local function getPlayerVisual(player)
+	local visual = Controller.PlayerEntries[player]
+	if not visual then
+		visual = createVisual(false)
+		Controller.PlayerEntries[player] = visual
+	end
+	return visual
+end
+
+local function removePlayer(player)
+	local visual = Controller.PlayerEntries[player]
+	if visual then
+		removeVisual(visual)
+		Controller.PlayerEntries[player] = nil
+	end
+end
+
+-- 3D R6 Full Character Highlight System
+local function isR6Character(character)
+	if not character or not character:IsA("Model") then
+		return false
+	end
+	if character:FindFirstChild("Torso") ~= nil then
+		return true
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	return humanoid and humanoid.RigType == Enum.HumanoidRigType.R6 or false
+end
+
+local function getHighlightParent()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			return hui
+		end
+	end
+	local okCore, core = pcall(function()
+		return CoreGui
+	end)
+	if okCore and core then
+		return core
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function removeHighlight(player)
+	local hl = Controller.HighlightEntries[player]
+	if hl then
+		pcall(function()
+			hl.Enabled = false
+			hl.Adornee = nil
+			hl:Destroy()
+		end)
+		Controller.HighlightEntries[player] = nil
+	end
+end
+
+local function clearAllHighlights()
+	for player in pairs(Controller.HighlightEntries) do
+		removeHighlight(player)
+	end
+end
+
+local function getOrCreateHighlight(player)
+	local hl = Controller.HighlightEntries[player]
+	if hl and hl.Parent then
+		return hl
+	end
+	hl = Instance.new("Highlight")
+	hl.Name = "RX_R6_Highlight_" .. player.Name
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.FillTransparency = Controller.Settings.HighlightFillTransparency
+	hl.OutlineTransparency = Controller.Settings.HighlightOutlineTransparency
+	hl.Enabled = false
+	pcall(function()
+		hl.Parent = getHighlightParent()
+	end)
+	Controller.HighlightEntries[player] = hl
+	return hl
+end
+
+local function getCurrentHighlightColor()
+	local settings = Controller.Settings
+	if settings.HighlightRainbow then
+		local hue = (os.clock() * 0.25) % 1
+		return Color3.fromHSV(hue, 1, 1)
+	end
+	return settings.HighlightColor
+end
+
+local function updateR6Highlights(origin)
+	local settings = Controller.Settings
+	if not settings.HighlightEnabled then
+		for _, hl in pairs(Controller.HighlightEntries) do
+			hl.Enabled = false
+			hl.Adornee = nil
+		end
+		return
+	end
+
+	local color = getCurrentHighlightColor()
+	local activePlayers = {}
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			activePlayers[player] = true
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local anchor = getAnchor(character)
+			local teammate = isTeammate(player)
+
+			if not character
+				or not character:IsDescendantOf(Workspace)
+				or not anchor
+				or not isR6Character(character)
+				or (humanoid and humanoid.Health <= 0)
+				or (settings.HighlightTeamCheck and teammate and not settings.HighlightShowTeammates) then
+				local existing = Controller.HighlightEntries[player]
+				if existing then
+					existing.Enabled = false
+					existing.Adornee = nil
+				end
+			else
+				local distance = (anchor.Position - origin).Magnitude
+				if distance > settings.HighlightMaxDistance then
+					local existing = Controller.HighlightEntries[player]
+					if existing then
+						existing.Enabled = false
+						existing.Adornee = nil
+					end
+				else
+					local hl = getOrCreateHighlight(player)
+					hl.Adornee = character
+					hl.FillColor = color
+					hl.OutlineColor = color
+					hl.FillTransparency = settings.HighlightFillTransparency
+					hl.OutlineTransparency = settings.HighlightOutlineTransparency
+					hl.Enabled = true
+				end
+			end
+		end
+	end
+
+	for player in pairs(Controller.HighlightEntries) do
+		if not activePlayers[player] then
+			removeHighlight(player)
+		end
+	end
+end
+
+local function looksLikeDrone(model)
+	if not model or not model:IsA("Model") then
+		return false
+	end
+
+	local owner = model:GetAttribute("player")
+	local throttle = model:GetAttribute("throttle")
+	if type(owner) ~= "string" or owner == "" or throttle == nil then
+		return false
+	end
+
+	local propellers = model:FindFirstChild("propellers")
+	local primaryPart = model.PrimaryPart
+	local rootAttachment = primaryPart and primaryPart:FindFirstChild("RootAttachment")
+	return propellers ~= nil or rootAttachment ~= nil
+end
+
+local function registerDrone(model)
+	if Controller.DroneEntries[model] or not looksLikeDrone(model) then
+		return
+	end
+	Controller.DroneEntries[model] = createVisual(true)
+end
+
+local function removeDrone(model)
+	local visual = Controller.DroneEntries[model]
+	if visual then
+		removeVisual(visual)
+		Controller.DroneEntries[model] = nil
+	end
+end
+
+local function discoverDrones()
+	local candidates
+	local success, result = pcall(function()
+		return Workspace:QueryDescendants("Model[$player], Model[$throttle], Model:has(#propellers)")
+	end)
+
+	if success and type(result) == "table" then
+		candidates = result
+	else
+		candidates = {}
+		for _, descendant in ipairs(Workspace:GetDescendants()) do
+			if descendant:IsA("Model") then
+				table.insert(candidates, descendant)
+			end
+		end
+	end
+
+	for _, candidate in pairs(candidates) do
+		registerDrone(candidate)
+	end
+end
+
+local function updatePlayers(camera, origin)
+	local settings = Controller.Settings
+	local present = {}
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			present[player] = true
+			local visual = getPlayerVisual(player)
+			local character = player.Character
+			local anchor = getAnchor(character)
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local teammate = isTeammate(player)
+
+			if not settings.PlayerEnabled
+				or not character
+				or not character:IsDescendantOf(Workspace)
+				or not anchor
+				or humanoid and humanoid.Health <= 0
+				or teammate and not settings.ShowTeammates then
+				hideVisual(visual)
+			else
+				local distance = (anchor.Position - origin).Magnitude
+				if distance > settings.PlayerMaxDistance then
+					hideVisual(visual)
+				else
+					local pieces = {}
+					if settings.PlayerNames then
+						table.insert(pieces, player.DisplayName ~= player.Name and player.DisplayName .. " (@" .. player.Name .. ")" or player.Name)
+					end
+					if settings.PlayerDistance then
+						table.insert(pieces, string.format("[%ds]", math.floor(distance + 0.5)))
+					end
+					local color = teammate and settings.TeammateColor or settings.EnemyColor
+					renderVisual(
+						visual,
+						character,
+						table.concat(pieces, " "),
+						color,
+						settings.PlayerBoxes,
+						settings.PlayerNames or settings.PlayerDistance,
+						settings.PlayerTracers,
+						camera
+					)
+				end
+			end
+		end
+	end
+
+	for player in pairs(Controller.PlayerEntries) do
+		if not present[player] then
+			removePlayer(player)
+		end
+	end
+end
+
+local function updateDrones(camera, origin)
+	local settings = Controller.Settings
+
+	for model, visual in pairs(Controller.DroneEntries) do
+		if not model.Parent or not model:IsDescendantOf(Workspace) or not looksLikeDrone(model) then
+			removeDrone(model)
+		else
+			local anchor = getAnchor(model)
+			local ownerName = model:GetAttribute("player")
+			if not settings.DroneEnabled or not anchor or ownerName == LocalPlayer.Name and not settings.ShowOwnDrone then
+				hideVisual(visual)
+			else
+				local distance = (anchor.Position - origin).Magnitude
+				if distance > settings.DroneMaxDistance then
+					hideVisual(visual)
+				else
+					local ownerPlayer = Players:FindFirstChild(ownerName)
+					local friendly, teamName = getPlayerTeamState(ownerPlayer)
+					local isOwnDrone = ownerName == LocalPlayer.Name
+					local color
+					if friendly == true then
+						color = settings.FriendlyDroneColor
+					elseif friendly == false then
+						color = settings.EnemyDroneColor
+					else
+						color = settings.UnknownDroneColor
+					end
+					if settings.DroneTeamCheck and friendly == true and not isOwnDrone then
+						hideVisual(visual)
+					else
+						local pieces = {}
+						if settings.DroneNames then
+							table.insert(pieces, "Drone: " .. ownerName)
+						end
+						if settings.DroneTeams then
+							table.insert(pieces, "[" .. string.upper(teamName) .. "]")
+						end
+						if settings.DroneDistance then
+							table.insert(pieces, string.format("[%ds]", math.floor(distance + 0.5)))
+						end
+						renderVisual(
+							visual,
+							model,
+							table.concat(pieces, " "),
+							color,
+							settings.DroneBoxes,
+							settings.DroneNames or settings.DroneTeams or settings.DroneDistance,
+							settings.DroneTracers,
+							camera
+						)
+						renderRearArrow(visual, anchor, color, camera)
+					end
+				end
+			end
+		end
+	end
+end
+
+installSilentAimHook()
+
+local ScreenGuiRef
+local ActiveTweens = {}
+local ToggleSetters = {}
+
+local function trackTween(tween)
+	table.insert(ActiveTweens, tween)
+	return tween
+end
+
+local function cleanup()
+	if Controller.Unloaded then
+		return
+	end
+
+	Controller.Unloaded = true
+	Controller.SilentTarget = nil
+	Controller.SilentTargetKind = nil
+	SilentFOVCircle.Visible = false
+
+	for _, tween in ipairs(ActiveTweens) do
+		pcall(function()
+			tween:Cancel()
+		end)
+	end
+	table.clear(ActiveTweens)
+
+	for _, connection in ipairs(Controller.Connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(Controller.Connections)
+
+	for player, visual in pairs(Controller.PlayerEntries) do
+		removeVisual(visual)
+		Controller.PlayerEntries[player] = nil
+	end
+
+	for model, visual in pairs(Controller.DroneEntries) do
+		removeVisual(visual)
+		Controller.DroneEntries[model] = nil
+	end
+
+	clearAllHighlights()
+	removeDrawing(SilentFOVCircle)
+
+	if ScreenGuiRef then
+		pcall(function()
+			ScreenGuiRef:Destroy()
+		end)
+		ScreenGuiRef = nil
+	end
+
+	if CalculateDirectionTarget then
+		if type(restorefunction) == "function" then
+			pcall(restorefunction, CalculateDirectionTarget)
+		elseif type(hookfunction) == "function" and OriginalCalculateDirection then
+			pcall(hookfunction, CalculateDirectionTarget, OriginalCalculateDirection)
+		end
+	end
+	Controller.FastCastHookInstalled = false
+
+	if Environment.LostFrontDrawingESP == Controller then
+		Environment.LostFrontDrawingESP = nil
+	end
+end
+
+Controller.Unload = cleanup
+
+-- ============================================================================
+-- RESUSXSCRIPT MOBILE GUI (BLACK / ELECTRIC BLUE / WHITE TEXT, NON-DRAGGABLE)
+-- ============================================================================
+
+local function getGuiParent()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			return hui
+		end
+	end
+	local okCore, core = pcall(function()
+		return CoreGui
+	end)
+	if okCore and core then
+		return core
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local Theme = {
+	BgMain = Color3.fromRGB(10, 12, 18),
+	BgCard = Color3.fromRGB(16, 21, 32),
+	BgRow = Color3.fromRGB(22, 29, 44),
+	Accent = Color3.fromRGB(0, 162, 255),
+	AccentSoft = Color3.fromRGB(14, 58, 96),
+	Border = Color3.fromRGB(0, 145, 255),
+	Text = Color3.fromRGB(255, 255, 255),
+	TextMuted = Color3.fromRGB(185, 205, 230),
+	BarTrack = Color3.fromRGB(18, 26, 40),
+	WhiteBar = Color3.fromRGB(255, 255, 255),
+	Danger = Color3.fromRGB(225, 65, 85)
+}
+
+local function addCorner(instance, radius)
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, radius)
+	corner.Parent = instance
+	return corner
+end
+
+local function addStroke(instance, color, thickness)
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = color or Theme.Border
+	stroke.Thickness = thickness or 1.2
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Parent = instance
+	return stroke
+end
+
+local function addPadding(instance, left, right, top, bottom)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, left or 8)
+	pad.PaddingRight = UDim.new(0, right or 8)
+	pad.PaddingTop = UDim.new(0, top or 8)
+	pad.PaddingBottom = UDim.new(0, bottom or 8)
+	pad.Parent = instance
+	return pad
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ResusXscript_LostFront"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 999
+ScreenGui.IgnoreGuiInset = true
+ScreenGuiRef = ScreenGui
+
+local parentSuccess = pcall(function()
+	ScreenGui.Parent = getGuiParent()
+end)
+if not parentSuccess or not ScreenGui.Parent then
+	ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+-- Small 10-Second Loader
+local LoaderBackdrop = Instance.new("Frame")
+LoaderBackdrop.Name = "LoaderBackdrop"
+LoaderBackdrop.Size = UDim2.fromScale(1, 1)
+LoaderBackdrop.Position = UDim2.fromScale(0, 0)
+LoaderBackdrop.BackgroundColor3 = Color3.fromRGB(6, 8, 13)
+LoaderBackdrop.BackgroundTransparency = 0.35
+LoaderBackdrop.BorderSizePixel = 0
+LoaderBackdrop.Active = true
+LoaderBackdrop.Parent = ScreenGui
+
+local LoaderCard = Instance.new("Frame")
+LoaderCard.Name = "LoaderCard"
+LoaderCard.AnchorPoint = Vector2.new(0.5, 0.5)
+LoaderCard.Position = UDim2.fromScale(0.5, 0.5)
+LoaderCard.Size = UDim2.fromOffset(310, 124)
+LoaderCard.BackgroundColor3 = Theme.BgMain
+LoaderCard.BorderSizePixel = 0
+LoaderCard.Active = true
+LoaderCard.Parent = LoaderBackdrop
+addCorner(LoaderCard, 12)
+addStroke(LoaderCard, Theme.Accent, 1.5)
+
+local LoaderSizeLimit = Instance.new("UISizeConstraint")
+LoaderSizeLimit.MaxSize = Vector2.new(330, 130)
+LoaderSizeLimit.MinSize = Vector2.new(250, 114)
+LoaderSizeLimit.Parent = LoaderCard
+
+local AnonLabel = Instance.new("TextLabel")
+AnonLabel.Name = "AnonLabel"
+AnonLabel.Size = UDim2.new(1, -16, 0, 22)
+AnonLabel.Position = UDim2.fromOffset(8, 12)
+AnonLabel.BackgroundTransparency = 1
+AnonLabel.Font = Enum.Font.GothamBold
+AnonLabel.TextSize = 13
+AnonLabel.TextColor3 = Theme.Text
+AnonLabel.Text = "keep anonymous to social media"
+AnonLabel.TextXAlignment = Enum.TextXAlignment.Center
+AnonLabel.TextScaled = false
+AnonLabel.TextTruncate = Enum.TextTruncate.AtEnd
+AnonLabel.Parent = LoaderCard
+
+local BarTrack = Instance.new("Frame")
+BarTrack.Name = "BarTrack"
+BarTrack.Size = UDim2.new(1, -28, 0, 16)
+BarTrack.Position = UDim2.new(0, 14, 0, 48)
+BarTrack.BackgroundColor3 = Theme.BarTrack
+BarTrack.BorderSizePixel = 0
+BarTrack.Parent = LoaderCard
+addCorner(BarTrack, 8)
+addStroke(BarTrack, Theme.Accent, 1)
+
+local BarFill = Instance.new("Frame")
+BarFill.Name = "BarFill"
+BarFill.Size = UDim2.new(0, 0, 1, 0)
+BarFill.Position = UDim2.fromScale(0, 0)
+BarFill.BackgroundColor3 = Theme.Accent
+BarFill.BorderSizePixel = 0
+BarFill.Parent = BarTrack
+addCorner(BarFill, 8)
+
+local PercentLabel = Instance.new("TextLabel")
+PercentLabel.Size = UDim2.new(1, -16, 0, 20)
+PercentLabel.Position = UDim2.fromOffset(8, 76)
+PercentLabel.BackgroundTransparency = 1
+PercentLabel.Font = Enum.Font.GothamBold
+PercentLabel.TextSize = 13
+PercentLabel.TextColor3 = Theme.Text
+PercentLabel.Text = "0%"
+PercentLabel.TextXAlignment = Enum.TextXAlignment.Center
+PercentLabel.Parent = LoaderCard
+
+-- Bottom White Line Only (Non-Draggable, 30% Transparency -> BackgroundTransparency = 0.3)
+local BottomPillBar = Instance.new("TextButton")
+BottomPillBar.Name = "BottomPillBar"
+BottomPillBar.AnchorPoint = Vector2.new(0.5, 1)
+BottomPillBar.Position = UDim2.new(0.5, 0, 1, -10)
+BottomPillBar.Size = UDim2.fromOffset(146, 10)
+BottomPillBar.BackgroundColor3 = Theme.WhiteBar
+BottomPillBar.BackgroundTransparency = 0.3
+BottomPillBar.BorderSizePixel = 0
+BottomPillBar.AutoButtonColor = false
+BottomPillBar.Active = true
+BottomPillBar.Draggable = false
+BottomPillBar.Visible = false
+BottomPillBar.Text = ""
+BottomPillBar.Parent = ScreenGui
+addCorner(BottomPillBar, 999)
+
+-- Main Non-Draggable Window (Slides in from right after 10s loader)
+local OpenPos = UDim2.new(0.5, 0, 0.5, 4)
+local ClosedPos = UDim2.new(1.5, 0, 0.5, 4)
+
+local MainWindow = Instance.new("Frame")
+MainWindow.Name = "MainWindow"
+MainWindow.AnchorPoint = Vector2.new(0.5, 0.5)
+MainWindow.Position = ClosedPos
+MainWindow.Size = UDim2.new(0.9, 0, 0.78, 0)
+MainWindow.BackgroundColor3 = Theme.BgMain
+MainWindow.BorderSizePixel = 0
+MainWindow.Active = true
+MainWindow.Draggable = false
+MainWindow.ClipsDescendants = true
+MainWindow.Visible = false
+MainWindow.Parent = ScreenGui
+addCorner(MainWindow, 14)
+addStroke(MainWindow, Theme.Accent, 1.8)
+
+local SizeConstraint = Instance.new("UISizeConstraint")
+SizeConstraint.MinSize = Vector2.new(310, 250)
+SizeConstraint.MaxSize = Vector2.new(620, 440)
+SizeConstraint.Parent = MainWindow
+
+-- Top Header Bar (Non-Draggable)
+local Header = Instance.new("Frame")
+Header.Name = "Header"
+Header.Size = UDim2.new(1, 0, 0, 44)
+Header.Position = UDim2.fromOffset(0, 0)
+Header.BackgroundColor3 = Theme.BgCard
+Header.BorderSizePixel = 0
+Header.Parent = MainWindow
+
+local HeaderLine = Instance.new("Frame")
+HeaderLine.Size = UDim2.new(1, 0, 0, 2)
+HeaderLine.Position = UDim2.new(0, 0, 1, -2)
+HeaderLine.BackgroundColor3 = Theme.Accent
+HeaderLine.BorderSizePixel = 0
+HeaderLine.Parent = Header
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -24, 1, 0)
+TitleLabel.Position = UDim2.fromOffset(14, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 15
+TitleLabel.TextColor3 = Theme.Text
+TitleLabel.Text = "ResusXscript  •  Lost Front (R6)"
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+TitleLabel.Parent = Header
+
+-- Separate Function Tabs Bar (Each function has its own tab)
+local TabBar = Instance.new("ScrollingFrame")
+TabBar.Name = "TabBar"
+TabBar.Size = UDim2.new(1, -16, 0, 38)
+TabBar.Position = UDim2.fromOffset(8, 50)
+TabBar.BackgroundColor3 = Theme.BgCard
+TabBar.BorderSizePixel = 0
+TabBar.ScrollBarThickness = 2
+TabBar.ScrollBarImageColor3 = Theme.Accent
+TabBar.ScrollingDirection = Enum.ScrollingDirection.X
+TabBar.CanvasSize = UDim2.fromScale(0, 0)
+TabBar.AutomaticCanvasSize = Enum.AutomaticSize.X
+TabBar.Parent = MainWindow
+addCorner(TabBar, 9)
+addStroke(TabBar, Theme.Accent, 1)
+
+local TabListLayout = Instance.new("UIListLayout")
+TabListLayout.FillDirection = Enum.FillDirection.Horizontal
+TabListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+TabListLayout.Padding = UDim.new(0, 6)
+TabListLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+TabListLayout.Parent = TabBar
+addPadding(TabBar, 6, 6, 4, 4)
+
+-- Content Pages Container
+local ContentArea = Instance.new("Frame")
+ContentArea.Name = "ContentArea"
+ContentArea.Size = UDim2.new(1, -16, 1, -98)
+ContentArea.Position = UDim2.fromOffset(8, 92)
+ContentArea.BackgroundTransparency = 1
+ContentArea.Parent = MainWindow
+
+local Pages = {}
+local TabButtons = {}
+
+local function selectTab(tabName)
+	for name, page in pairs(Pages) do
+		page.Visible = (name == tabName)
+	end
+	for name, btn in pairs(TabButtons) do
+		local selected = (name == tabName)
+		btn.BackgroundColor3 = selected and Theme.Accent or Theme.BgRow
+		btn.TextColor3 = Theme.Text
+		local stroke = btn:FindFirstChildOfClass("UIStroke")
+		if stroke then
+			stroke.Color = selected and Theme.Text or Theme.Border
+		end
+	end
+end
+
+local function createFunctionTab(tabName, order)
+	local tabBtn = Instance.new("TextButton")
+	tabBtn.Name = "Tab_" .. tabName
+	tabBtn.LayoutOrder = order
+	tabBtn.Size = UDim2.fromOffset(96, 28)
+	tabBtn.BackgroundColor3 = Theme.BgRow
+	tabBtn.BorderSizePixel = 0
+	tabBtn.AutoButtonColor = false
+	tabBtn.Font = Enum.Font.GothamBold
+	tabBtn.TextSize = 12
+	tabBtn.TextColor3 = Theme.Text
+	tabBtn.Text = tabName
+	tabBtn.Parent = TabBar
+	addCorner(tabBtn, 7)
+	addStroke(tabBtn, Theme.Border, 1)
+	TabButtons[tabName] = tabBtn
+
+	local page = Instance.new("ScrollingFrame")
+	page.Name = "Page_" .. tabName
+	page.Size = UDim2.fromScale(1, 1)
+	page.Position = UDim2.fromScale(0, 0)
+	page.BackgroundColor3 = Theme.BgCard
+	page.BorderSizePixel = 0
+	page.ScrollBarThickness = 4
+	page.ScrollBarImageColor3 = Theme.Accent
+	page.CanvasSize = UDim2.fromScale(0, 0)
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.Visible = false
+	page.Parent = ContentArea
+	addCorner(page, 10)
+	addStroke(page, Theme.Accent, 1)
+
+	local layout = Instance.new("UIListLayout")
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Padding = UDim.new(0, 7)
+	layout.Parent = page
+	addPadding(page, 8, 8, 8, 10)
+
+	tabBtn.MouseButton1Click:Connect(function()
+		selectTab(tabName)
+	end)
+
+	Pages[tabName] = page
+	return page
+end
+
+local function makeSectionLabel(parent, text, order)
+	local lbl = Instance.new("TextLabel")
+	lbl.LayoutOrder = order
+	lbl.Size = UDim2.new(1, 0, 0, 22)
+	lbl.BackgroundColor3 = Theme.AccentSoft
+	lbl.BorderSizePixel = 0
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 12
+	lbl.TextColor3 = Theme.Text
+	lbl.Text = "  " .. text
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = parent
+	addCorner(lbl, 6)
+	return lbl
+end
+
+local function makeToggleRow(parent, key, labelText, initialValue, order, onChanged)
+	local row = Instance.new("Frame")
+	row.LayoutOrder = order
+	row.Size = UDim2.new(1, 0, 0, 38)
+	row.BackgroundColor3 = Theme.BgRow
+	row.BorderSizePixel = 0
+	row.Parent = parent
+	addCorner(row, 8)
+	addStroke(row, Color3.fromRGB(0, 105, 190), 1)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -76, 1, 0)
+	lbl.Position = UDim2.fromOffset(10, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamSemibold
+	lbl.TextSize = 13
+	lbl.TextColor3 = Theme.Text
+	lbl.Text = labelText
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	lbl.Parent = row
+
+	local state = initialValue and true or false
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(58, 26)
+	btn.Position = UDim2.new(1, -66, 0.5, -13)
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = false
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.TextColor3 = Theme.Text
+	btn.Parent = row
+	addCorner(btn, 6)
+
+	local function refreshVisual()
+		if state then
+			btn.BackgroundColor3 = Theme.Accent
+			btn.Text = "ON"
+		else
+			btn.BackgroundColor3 = Color3.fromRGB(35, 43, 58)
+			btn.Text = "OFF"
+		end
+	end
+	refreshVisual()
+
+	local function setState(newVal, fireCallback)
+		state = newVal and true or false
+		refreshVisual()
+		if fireCallback and onChanged then
+			onChanged(state)
+		end
+	end
+
+	if key then
+		ToggleSetters[key] = setState
+	end
+
+	btn.MouseButton1Click:Connect(function()
+		setState(not state, true)
+	end)
+
+	return row, setState
+end
+
+local function makeSliderRow(parent, labelText, minVal, maxVal, defaultVal, suffix, order, onChanged)
+	local row = Instance.new("Frame")
+	row.LayoutOrder = order
+	row.Size = UDim2.new(1, 0, 0, 50)
+	row.BackgroundColor3 = Theme.BgRow
+	row.BorderSizePixel = 0
+	row.Parent = parent
+	addCorner(row, 8)
+	addStroke(row, Color3.fromRGB(0, 105, 190), 1)
+
+	local value = math.clamp(defaultVal, minVal, maxVal)
+	local sfx = suffix or ""
+
+	local topLbl = Instance.new("TextLabel")
+	topLbl.Size = UDim2.new(1, -16, 0, 20)
+	topLbl.Position = UDim2.fromOffset(8, 4)
+	topLbl.BackgroundTransparency = 1
+	topLbl.Font = Enum.Font.GothamSemibold
+	topLbl.TextSize = 12
+	topLbl.TextColor3 = Theme.Text
+	topLbl.TextXAlignment = Enum.TextXAlignment.Left
+	topLbl.Text = string.format("%s: %d%s", labelText, math.floor(value + 0.5), sfx)
+	topLbl.Parent = row
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, -16, 0, 14)
+	track.Position = UDim2.fromOffset(8, 28)
+	track.BackgroundColor3 = Theme.BarTrack
+	track.BorderSizePixel = 0
+	track.Parent = row
+	addCorner(track, 6)
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.fromScale((value - minVal) / math.max(1, maxVal - minVal), 1)
+	fill.BackgroundColor3 = Theme.Accent
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+	addCorner(fill, 6)
+
+	local dragging = false
+
+	local function applyFromX(inputX)
+		local ratio = math.clamp((inputX - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+		local raw = minVal + (maxVal - minVal) * ratio
+		local rounded = math.floor(raw + 0.5)
+		value = rounded
+		fill.Size = UDim2.fromScale((rounded - minVal) / math.max(1, maxVal - minVal), 1)
+		topLbl.Text = string.format("%s: %d%s", labelText, rounded, sfx)
+		if onChanged then
+			onChanged(rounded)
+		end
+	end
+
+	addConnection(track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			applyFromX(input.Position.X)
+		end
+	end))
+
+	addConnection(UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			applyFromX(input.Position.X)
+		end
+	end))
+
+	addConnection(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+
+	return row
+end
+
+local function makeCycleRow(parent, labelText, optionsList, defaultOption, order, onChanged)
+	local row = Instance.new("Frame")
+	row.LayoutOrder = order
+	row.Size = UDim2.new(1, 0, 0, 38)
+	row.BackgroundColor3 = Theme.BgRow
+	row.BorderSizePixel = 0
+	row.Parent = parent
+	addCorner(row, 8)
+	addStroke(row, Color3.fromRGB(0, 105, 190), 1)
+
+	local idx = 1
+	for i, opt in ipairs(optionsList) do
+		if opt == defaultOption then
+			idx = i
+			break
+		end
+	end
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.42, -8, 1, 0)
+	lbl.Position = UDim2.fromOffset(10, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamSemibold
+	lbl.TextSize = 12
+	lbl.TextColor3 = Theme.Text
+	lbl.Text = labelText
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	lbl.Parent = row
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0.56, -12, 0, 26)
+	btn.Position = UDim2.new(0.43, 2, 0.5, -13)
+	btn.BackgroundColor3 = Theme.AccentSoft
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = false
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.TextColor3 = Theme.Text
+	btn.Text = tostring(optionsList[idx])
+	btn.TextTruncate = Enum.TextTruncate.AtEnd
+	btn.Parent = row
+	addCorner(btn, 6)
+	addStroke(btn, Theme.Accent, 1)
+
+	btn.MouseButton1Click:Connect(function()
+		idx = (idx % #optionsList) + 1
+		local chosen = optionsList[idx]
+		btn.Text = tostring(chosen)
+		if onChanged then
+			onChanged(chosen)
+		end
+	end)
+
+	return row
+end
+
+local function makeActionButton(parent, text, bgColor, order, onClick)
+	local btn = Instance.new("TextButton")
+	btn.LayoutOrder = order
+	btn.Size = UDim2.new(1, 0, 0, 38)
+	btn.BackgroundColor3 = bgColor or Theme.Accent
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = false
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 13
+	btn.TextColor3 = Theme.Text
+	btn.Text = text
+	btn.Parent = parent
+	addCorner(btn, 8)
+	addStroke(btn, Theme.Text, 0.8)
+
+	btn.MouseButton1Click:Connect(function()
+		if onClick then
+			onClick()
+		end
+	end)
+	return btn
+end
+
+-- Create Separate Tabs per Function
+local SilentTab = createFunctionTab("Silent Aim", 1)
+local PlayerTab = createFunctionTab("Players", 2)
+local DroneTab = createFunctionTab("Drones", 3)
+local HighlightTab = createFunctionTab("Highlight", 4)
+local VisualTab = createFunctionTab("Visuals", 5)
+local SystemTab = createFunctionTab("System", 6)
+
+-- Tab 1: Silent Aim
+local o = 1
+makeSectionLabel(SilentTab, "SILENT AIM CORE", o); o += 1
+makeToggleRow(SilentTab, "SilentAimEnabled", "Silent Aim Enabled", Controller.Settings.SilentAimEnabled, o, function(v)
+	Controller.Settings.SilentAimEnabled = v
+	if not v then
+		Controller.SilentTarget = nil
+		Controller.SilentTargetKind = nil
+	end
+end); o += 1
+makeToggleRow(SilentTab, nil, "Team Check", Controller.Settings.SilentAimTeamCheck, o, function(v)
+	Controller.Settings.SilentAimTeamCheck = v
+end); o += 1
+makeToggleRow(SilentTab, nil, "Visibility Check", Controller.Settings.SilentAimVisibilityCheck, o, function(v)
+	Controller.Settings.SilentAimVisibilityCheck = v
+end); o += 1
+makeToggleRow(SilentTab, nil, "Movement & Drop Prediction", Controller.Settings.SilentAimPrediction, o, function(v)
+	Controller.Settings.SilentAimPrediction = v
+end); o += 1
+makeSliderRow(SilentTab, "Hit Chance", 0, 100, Controller.Settings.SilentAimHitChance, "%", o, function(v)
+	Controller.Settings.SilentAimHitChance = v
+end); o += 1
+
+makeSectionLabel(SilentTab, "TARGETING & FOV", o); o += 1
+makeCycleRow(SilentTab, "Target Type", { "Players and Drones", "Players", "Drones" }, Controller.Settings.SilentAimTargetType, o, function(v)
+	Controller.Settings.SilentAimTargetType = v
+	Controller.SilentTarget = nil
+	Controller.SilentTargetKind = nil
+end); o += 1
+makeCycleRow(SilentTab, "Target Part", { "Head", "UpperTorso", "Torso", "HumanoidRootPart", "Random" }, Controller.Settings.SilentAimTargetPart, o, function(v)
+	Controller.Settings.SilentAimTargetPart = v
+end); o += 1
+makeSliderRow(SilentTab, "FOV Radius", 20, 500, Controller.Settings.SilentAimFOV, " px", o, function(v)
+	Controller.Settings.SilentAimFOV = v
+end); o += 1
+makeSliderRow(SilentTab, "Max Distance", 100, 5000, Controller.Settings.SilentAimMaxDistance, " studs", o, function(v)
+	Controller.Settings.SilentAimMaxDistance = v
+end); o += 1
+makeToggleRow(SilentTab, nil, "Show FOV Circle", Controller.Settings.SilentAimShowFOV, o, function(v)
+	Controller.Settings.SilentAimShowFOV = v
+end); o += 1
+makeSliderRow(SilentTab, "FOV Thickness", 1, 4, Controller.Settings.SilentAimFOVThickness, "", o, function(v)
+	Controller.Settings.SilentAimFOVThickness = v
+end); o += 1
+makeSliderRow(SilentTab, "FOV Opacity", 10, 100, math.floor(Controller.Settings.SilentAimFOVOpacity * 100 + 0.5), "%", o, function(v)
+	Controller.Settings.SilentAimFOVOpacity = v / 100
+end); o += 1
+
+-- Tab 2: Players ESP
+o = 1
+makeSectionLabel(PlayerTab, "PLAYER ESP", o); o += 1
+makeToggleRow(PlayerTab, "PlayerEnabled", "Player ESP Enabled", Controller.Settings.PlayerEnabled, o, function(v)
+	Controller.Settings.PlayerEnabled = v
+end); o += 1
+makeToggleRow(PlayerTab, nil, "Boxes", Controller.Settings.PlayerBoxes, o, function(v)
+	Controller.Settings.PlayerBoxes = v
+end); o += 1
+makeToggleRow(PlayerTab, nil, "Names", Controller.Settings.PlayerNames, o, function(v)
+	Controller.Settings.PlayerNames = v
+end); o += 1
+makeToggleRow(PlayerTab, nil, "Distance", Controller.Settings.PlayerDistance, o, function(v)
+	Controller.Settings.PlayerDistance = v
+end); o += 1
+makeToggleRow(PlayerTab, nil, "Tracers", Controller.Settings.PlayerTracers, o, function(v)
+	Controller.Settings.PlayerTracers = v
+end); o += 1
+makeToggleRow(PlayerTab, nil, "Show Teammates", Controller.Settings.ShowTeammates, o, function(v)
+	Controller.Settings.ShowTeammates = v
+end); o += 1
+makeSliderRow(PlayerTab, "Max Distance", 100, 5000, Controller.Settings.PlayerMaxDistance, " studs", o, function(v)
+	Controller.Settings.PlayerMaxDistance = v
+end); o += 1
+
+-- Tab 3: Drones ESP
+o = 1
+makeSectionLabel(DroneTab, "DRONE ESP", o); o += 1
+makeToggleRow(DroneTab, "DroneEnabled", "Drone ESP Enabled", Controller.Settings.DroneEnabled, o, function(v)
+	Controller.Settings.DroneEnabled = v
+end); o += 1
+makeToggleRow(DroneTab, nil, "Boxes", Controller.Settings.DroneBoxes, o, function(v)
+	Controller.Settings.DroneBoxes = v
+end); o += 1
+makeToggleRow(DroneTab, nil, "Owner Names", Controller.Settings.DroneNames, o, function(v)
+	Controller.Settings.DroneNames = v
+end); o += 1
+makeToggleRow(DroneTab, nil, "Team Labels", Controller.Settings.DroneTeams, o, function(v)
+	Controller.Settings.DroneTeams = v
+end); o += 1
+makeToggleRow(DroneTab, nil, "Distance", Controller.Settings.DroneDistance, o, function(v)
+	Controller.Settings.DroneDistance = v
+end); o += 1
+makeToggleRow(DroneTab, nil, "Tracers", Controller.Settings.DroneTracers, o, function(v)
+	Controller.Settings.DroneTracers = v
+end); o += 1
+makeToggleRow(DroneTab, nil, "Rear Drone Arrows", Controller.Settings.DroneRearArrows, o, function(v)
+	Controller.Settings.DroneRearArrows = v
+end); o += 1
+makeToggleRow(DroneTab, nil, "Team Check", Controller.Settings.DroneTeamCheck, o, function(v)
+	Controller.Settings.DroneTeamCheck = v
+end); o += 1
+makeToggleRow(DroneTab, nil, "Show Own Drone", Controller.Settings.ShowOwnDrone, o, function(v)
+	Controller.Settings.ShowOwnDrone = v
+end); o += 1
+makeSliderRow(DroneTab, "Max Distance", 100, 5000, Controller.Settings.DroneMaxDistance, " studs", o, function(v)
+	Controller.Settings.DroneMaxDistance = v
+end); o += 1
+makeActionButton(DroneTab, "Rescan Drones Now", Theme.Accent, o, function()
+	discoverDrones()
+end); o += 1
+
+-- Tab 4: 3D R6 Full Character Highlight
+o = 1
+makeSectionLabel(HighlightTab, "3D R6 CHARACTER HIGHLIGHT", o); o += 1
+makeToggleRow(HighlightTab, "HighlightEnabled", "R6 Highlight Enabled", Controller.Settings.HighlightEnabled, o, function(v)
+	Controller.Settings.HighlightEnabled = v
+end); o += 1
+makeToggleRow(HighlightTab, nil, "Rainbow Highlight", Controller.Settings.HighlightRainbow, o, function(v)
+	Controller.Settings.HighlightRainbow = v
+end); o += 1
+makeToggleRow(HighlightTab, nil, "Team Check", Controller.Settings.HighlightTeamCheck, o, function(v)
+	Controller.Settings.HighlightTeamCheck = v
+end); o += 1
+makeToggleRow(HighlightTab, nil, "Show Teammates", Controller.Settings.HighlightShowTeammates, o, function(v)
+	Controller.Settings.HighlightShowTeammates = v
+end); o += 1
+makeSliderRow(HighlightTab, "Red Color", 0, 255, math.floor(Controller.Settings.HighlightColor.R * 255 + 0.5), "", o, function(r)
+	local c = Controller.Settings.HighlightColor
+	Controller.Settings.HighlightColor = Color3.fromRGB(r, math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+end); o += 1
+makeSliderRow(HighlightTab, "Green Color", 0, 255, math.floor(Controller.Settings.HighlightColor.G * 255 + 0.5), "", o, function(g)
+	local c = Controller.Settings.HighlightColor
+	Controller.Settings.HighlightColor = Color3.fromRGB(math.floor(c.R * 255 + 0.5), g, math.floor(c.B * 255 + 0.5))
+end); o += 1
+makeSliderRow(HighlightTab, "Blue Color", 0, 255, math.floor(Controller.Settings.HighlightColor.B * 255 + 0.5), "", o, function(b)
+	local c = Controller.Settings.HighlightColor
+	Controller.Settings.HighlightColor = Color3.fromRGB(math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), b)
+end); o += 1
+makeSliderRow(HighlightTab, "Fill Opacity", 0, 100, math.floor((1 - Controller.Settings.HighlightFillTransparency) * 100 + 0.5), "%", o, function(v)
+	Controller.Settings.HighlightFillTransparency = 1 - (v / 100)
+end); o += 1
+makeSliderRow(HighlightTab, "Outline Opacity", 0, 100, math.floor((1 - Controller.Settings.HighlightOutlineTransparency) * 100 + 0.5), "%", o, function(v)
+	Controller.Settings.HighlightOutlineTransparency = 1 - (v / 100)
+end); o += 1
+makeSliderRow(HighlightTab, "Max Distance", 100, 5000, Controller.Settings.HighlightMaxDistance, " studs", o, function(v)
+	Controller.Settings.HighlightMaxDistance = v
+end); o += 1
+
+-- Tab 5: Visuals & Arrows
+o = 1
+makeSectionLabel(VisualTab, "DRAWING VISUALS", o); o += 1
+makeSliderRow(VisualTab, "Box Thickness", 1, 4, Controller.Settings.BoxThickness, "", o, function(v)
+	Controller.Settings.BoxThickness = v
+end); o += 1
+makeSliderRow(VisualTab, "Text Size", 10, 24, Controller.Settings.TextSize, " px", o, function(v)
+	Controller.Settings.TextSize = v
+end); o += 1
+makeSliderRow(VisualTab, "ESP Opacity", 20, 100, math.floor(Controller.Settings.Opacity * 100 + 0.5), "%", o, function(v)
+	Controller.Settings.Opacity = v / 100
+end); o += 1
+makeSliderRow(VisualTab, "Rear Arrow Radius", 30, 180, Controller.Settings.RearArrowRadius, " px", o, function(v)
+	Controller.Settings.RearArrowRadius = v
+end); o += 1
+makeSliderRow(VisualTab, "Rear Arrow Size", 6, 24, Controller.Settings.RearArrowSize, " px", o, function(v)
+	Controller.Settings.RearArrowSize = v
+end); o += 1
+
+-- Tab 6: System
+o = 1
+makeSectionLabel(SystemTab, "SCRIPT CONTROLS", o); o += 1
+makeActionButton(SystemTab, "Unload Script", Theme.Danger, o, function()
+	Controller.Unload()
+end); o += 1
+
+selectTab("Silent Aim")
+
+local function enableAllMainFunctions()
+	Controller.Settings.SilentAimEnabled = true
+	Controller.Settings.PlayerEnabled = true
+	Controller.Settings.DroneEnabled = true
+	Controller.Settings.HighlightEnabled = true
+
+	if ToggleSetters.SilentAimEnabled then
+		ToggleSetters.SilentAimEnabled(true, false)
+	end
+	if ToggleSetters.PlayerEnabled then
+		ToggleSetters.PlayerEnabled(true, false)
+	end
+	if ToggleSetters.DroneEnabled then
+		ToggleSetters.DroneEnabled(true, false)
+	end
+	if ToggleSetters.HighlightEnabled then
+		ToggleSetters.HighlightEnabled(true, false)
+	end
+end
+
+-- Open / Close Slide Animation Controller (Triggered by Bottom White Line)
+local isOpen = false
+local function setWindowOpen(openState)
+	if Controller.Unloaded then
+		return
+	end
+	isOpen = openState and true or false
+	if isOpen then
+		MainWindow.Visible = true
+		MainWindow.Position = ClosedPos
+		local slideIn = trackTween(TweenService:Create(
+			MainWindow,
+			TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+			{ Position = OpenPos }
+		))
+		slideIn:Play()
+	else
+		local slideOut = trackTween(TweenService:Create(
+			MainWindow,
+			TweenInfo.new(0.26, Enum.EasingStyle.Quint, Enum.EasingDirection.In),
+			{ Position = ClosedPos }
+		))
+		slideOut:Play()
+		addConnection(slideOut.Completed:Connect(function(playbackState)
+			if playbackState == Enum.PlaybackState.Completed and not isOpen and MainWindow then
+				MainWindow.Visible = false
+			end
+		end))
+	end
+end
+
+BottomPillBar.MouseButton1Click:Connect(function()
+	setWindowOpen(not isOpen)
+end)
+
+-- 10-Second Loading Bar (0% -> 100%), Turn On All Functions, Then Slide In Main GUI
+task.spawn(function()
+	local duration = 10
+	local startTime = os.clock()
+
+	while not Controller.Unloaded do
+		local elapsed = os.clock() - startTime
+		local alpha = math.clamp(elapsed / duration, 0, 1)
+		local pct = math.floor(alpha * 100 + 0.5)
+
+		BarFill.Size = UDim2.fromScale(alpha, 1)
+		PercentLabel.Text = tostring(pct) .. "%"
+
+		if alpha >= 1 then
+			break
+		end
+		RunService.RenderStepped:Wait()
+	end
+
+	if Controller.Unloaded then
+		return
+	end
+
+	BarFill.Size = UDim2.fromScale(1, 1)
+	PercentLabel.Text = "100%"
+	task.wait(0.15)
+
+	if Controller.Unloaded then
+		return
+	end
+
+	local fadeOut = trackTween(TweenService:Create(
+		LoaderBackdrop,
+		TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{ BackgroundTransparency = 1 }
+	))
+	for _, desc in ipairs(LoaderCard:GetDescendants()) do
+		if desc:IsA("TextLabel") then
+			trackTween(TweenService:Create(desc, TweenInfo.new(0.2, Enum.EasingStyle.Quad), { TextTransparency = 1 })):Play()
+		elseif desc:IsA("Frame") then
+			trackTween(TweenService:Create(desc, TweenInfo.new(0.2, Enum.EasingStyle.Quad), { BackgroundTransparency = 1 })):Play()
+		elseif desc:IsA("UIStroke") then
+			trackTween(TweenService:Create(desc, TweenInfo.new(0.2, Enum.EasingStyle.Quad), { Transparency = 1 })):Play()
+		end
+	end
+	trackTween(TweenService:Create(LoaderCard, TweenInfo.new(0.2, Enum.EasingStyle.Quad), { BackgroundTransparency = 1 })):Play()
+	fadeOut:Play()
+	fadeOut.Completed:Wait()
+
+	if Controller.Unloaded then
+		return
+	end
+
+	LoaderBackdrop:Destroy()
+	enableAllMainFunctions()
+	BottomPillBar.Visible = true
+	setWindowOpen(true)
+end)
+
+addConnection(Players.PlayerRemoving:Connect(function(player)
+	removePlayer(player)
+	removeHighlight(player)
+end))
+addConnection(Workspace.DescendantAdded:Connect(function(descendant)
+	if descendant:IsA("Model") then
+		task.delay(0.35, function()
+			if not Controller.Unloaded then
+				registerDrone(descendant)
+			end
+		end)
+	end
+end))
+addConnection(RunService.RenderStepped:Connect(function()
+	if Controller.Unloaded then
+		return
+	end
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	updateSilentAimTarget(camera)
+	local origin = getDistanceOrigin(camera)
+	updatePlayers(camera, origin)
+	updateDrones(camera, origin)
+	updateR6Highlights(origin)
+end))
+
+task.spawn(function()
+	while not Controller.Unloaded do
+		discoverDrones()
+		task.wait(1.5)
+	end
+end)
